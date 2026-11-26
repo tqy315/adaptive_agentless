@@ -9,7 +9,6 @@ from datasets import load_dataset
 from tqdm import tqdm
 
 from agentless.util.api_requests import num_tokens_from_messages
-from agentless.util.ast_search import build_ast_context
 from agentless.util.model import make_model
 from agentless.util.postprocess_data import (
     check_code_differ_by_just_empty_lines,
@@ -270,78 +269,6 @@ def construct_topn_file_context(
     return topn_content, file_loc_intervals
 
 
-def _generate_iterative_samples(
-    message, args, logger, file_contents, file_loc_intervals
-):
-    """Generate candidates one at a time and stop after a valid edit.
-
-    This is the lightweight local loop used by the structure-guided variant.
-    Test output can be supplied on a later invocation with ``--feedback_file``;
-    syntax and edit validation happen immediately between candidates.
-    """
-    responses = []
-    iteration_message = message
-    for index in range(args.max_samples):
-        temperature = 0 if index == 0 else 0.8
-        model = make_model(
-            model=args.model,
-            logger=logger,
-            backend=args.backend,
-            max_tokens=1024,
-            temperature=temperature,
-            batch_size=1,
-        )
-        if args.mock:
-            response = {
-                "response": "",
-                "usage": {
-                    "prompt_tokens": num_tokens_from_messages(
-                        iteration_message, args.model
-                    ),
-                    "completion_tokens": 0,
-                },
-            }
-        elif args.str_replace_format:
-            response = model.codegen_w_tool(
-                iteration_message,
-                num_samples=1,
-                prompt_cache=index > 0,
-            )[0]
-        else:
-            response = model.codegen(
-                iteration_message,
-                num_samples=1,
-                prompt_cache=index > 0,
-            )[0]
-        responses.append(response)
-
-        if args.mock:
-            continue
-
-        edited_files, new_contents = _post_process_multifile_repair(
-            response["response"],
-            file_contents,
-            logger,
-            file_loc_intervals,
-            diff_format=args.diff_format,
-            str_replace_format=args.str_replace_format,
-        )
-        valid = bool(new_contents) and check_syntax(new_contents)
-        if valid:
-            logger.info("Iterative repair accepted a syntactically valid candidate")
-            break
-
-        logger.info("Iterative repair rejected candidate %s", index + 1)
-        iteration_message = (
-            f"{message}\n\n"
-            "### ITERATION FEEDBACK ###\n"
-            "The previous candidate did not produce a valid, syntactically "
-            "parseable edit. Generate a new candidate and preserve the required "
-            "file and edit format."
-        )
-    return responses
-
-
 def process_loc(loc, args, swe_bench_data, prev_o, write_lock=None):
     instance_id = loc["instance_id"]
 
@@ -432,27 +359,6 @@ def process_loc(loc, args, swe_bench_data, prev_o, write_lock=None):
         sticky_scroll=args.sticky_scroll,
     )
 
-    if args.ast_guided:
-        ast_context = build_ast_context(
-            problem_statement,
-            file_contents,
-            limit=args.ast_symbol_limit,
-        )
-        if ast_context:
-            topn_content = f"{topn_content}\n\n{ast_context}"
-            logger.info("Using AST-guided symbol context for repair")
-
-    if args.feedback_file:
-        with open(args.feedback_file, encoding="utf-8") as feedback_stream:
-            feedback = feedback_stream.read().strip()
-        if feedback:
-            problem_statement = (
-                f"{problem_statement}\n\n"
-                "### PREVIOUS VALIDATION FEEDBACK ###\n"
-                "Use this feedback to revise the patch and address the failure:\n"
-                f"{feedback}"
-            )
-
     if topn_content.strip() == "":
         if write_lock is not None:
             write_lock.acquire()
@@ -493,70 +399,71 @@ def process_loc(loc, args, swe_bench_data, prev_o, write_lock=None):
     logger.info(f"prompting with message:\n{message}")
 
     all_generations, counts, traj, prev_contents, file_names = [], [], [], [], []
-    if args.iterative_repair:
-        sample_responses = _generate_iterative_samples(
-            message,
-            args,
-            logger,
-            file_contents,
-            file_loc_intervals,
-        )
+    sample_responses = []
+    # get greedy sample
+    model = make_model(
+        model=args.model,
+        logger=logger,
+        backend=args.backend,
+        max_tokens=1024,
+        temperature=0,
+        batch_size=1,
+    )
+    if args.skip_greedy:
+        greedy_traj = {
+            "response": "",
+            "usage": {
+                "completion_tokens": 0,
+                "prompt_tokens": 0,
+            },
+        }
     else:
-        sample_responses = []
-        # Preserve the original fixed-budget sampling strategy for the baseline.
-        model = make_model(
-            model=args.model,
-            logger=logger,
-            backend=args.backend,
-            max_tokens=1024,
-            temperature=0,
-            batch_size=1,
-        )
-        if args.skip_greedy:
-            greedy_traj = {
-                "response": "",
-                "usage": {"completion_tokens": 0, "prompt_tokens": 0},
-            }
-        elif args.mock:
-            greedy_traj = {
-                "response": "",
-                "usage": {
-                    "prompt_tokens": num_tokens_from_messages(message, args.model),
-                },
-            }
-        elif args.str_replace_format:
-            greedy_traj = model.codegen_w_tool(
-                message, num_samples=1, prompt_cache=args.max_samples > 1
-            )[0]
-        else:
-            greedy_traj = model.codegen(
-                message, num_samples=1, prompt_cache=args.max_samples > 1
-            )[0]
-
-        sample_responses.append(greedy_traj)
-        model = make_model(
-            model=args.model,
-            logger=logger,
-            backend=args.backend,
-            max_tokens=1024,
-            temperature=0.8,
-            batch_size=max(args.max_samples - 1, 1),
-        )
-
         if args.mock:
-            first_traj = {
+            greedy_traj = {
                 "response": "",
                 "usage": {
                     "prompt_tokens": num_tokens_from_messages(message, args.model),
                 },
             }
-            later_traj = {"response": "", "usage": {"prompt_tokens": 0}}
-            sample_trajs = (
-                [first_traj] + [later_traj] * (args.max_samples - 2)
-                if args.max_samples > 1
-                else []
-            )
-        elif args.max_samples > 1:
+        else:
+            if args.str_replace_format:
+                greedy_traj = model.codegen_w_tool(
+                    message, num_samples=1, prompt_cache=args.max_samples > 1
+                )[0]
+            else:
+                greedy_traj = model.codegen(
+                    message, num_samples=1, prompt_cache=args.max_samples > 1
+                )[0]
+
+    sample_responses.append(greedy_traj)
+    # get temperature samples
+    model = make_model(
+        model=args.model,
+        logger=logger,
+        backend=args.backend,
+        max_tokens=1024,
+        temperature=0.8,
+        batch_size=args.max_samples - 1,  # minus the 1 greedy sample
+    )
+
+    if args.mock:
+        first_traj = {
+            "response": "",
+            "usage": {
+                "prompt_tokens": num_tokens_from_messages(message, args.model),
+            },
+        }
+        later_traj = {
+            "response": "",
+            "usage": {"prompt_tokens": 0},
+        }
+        if args.max_samples - 1:
+            sample_trajs = [first_traj] + [later_traj] * (args.max_samples - 2)
+        else:
+            sample_trajs = []
+    else:
+        if args.max_samples - 1:
+            # always use cached prompt if possible for later samples
             if args.str_replace_format:
                 sample_trajs = model.codegen_w_tool(
                     message, num_samples=args.max_samples - 1, prompt_cache=True
@@ -567,10 +474,11 @@ def process_loc(loc, args, swe_bench_data, prev_o, write_lock=None):
                 )
         else:
             sample_trajs = []
-        sample_responses.extend(sample_trajs)
+
+    sample_responses.extend(sample_trajs)
 
     count = 0
-    while count < len(sample_responses):
+    while count < args.max_samples:
         print(f"trying the {count + 1}-th sample ...")
         ret = sample_responses[count]
         count += 1
@@ -863,27 +771,6 @@ def main():
     parser.add_argument("--skip_greedy", action="store_true")
     parser.add_argument("--sticky_scroll", action="store_true")
     parser.add_argument(
-        "--ast_guided",
-        action="store_true",
-        help="Include AST-ranked symbols in repair prompts.",
-    )
-    parser.add_argument(
-        "--ast_symbol_limit",
-        type=int,
-        default=40,
-        help="Maximum AST symbols to include in repair prompts.",
-    )
-    parser.add_argument(
-        "--feedback_file",
-        type=str,
-        help="Read test or validation feedback from a previous repair iteration.",
-    )
-    parser.add_argument(
-        "--iterative_repair",
-        action="store_true",
-        help="Generate candidates sequentially and stop after a valid edit.",
-    )
-    parser.add_argument(
         "--num_threads",
         type=int,
         default=1,
@@ -937,18 +824,7 @@ def main():
     elif args.gen_and_process:
         repair(args)
         args.raw_output_file = args.output_file
-        if args.iterative_repair:
-            generated = load_jsonl(args.raw_output_file)
-            sample_count = max(
-                (
-                    len(item.get("all_generations", [[]])[0])
-                    for item in generated
-                ),
-                default=0,
-            )
-        else:
-            sample_count = args.max_samples
-        for i in range(sample_count):
+        for i in range(args.max_samples):
             args.output_file = args.raw_output_file.replace(
                 ".jsonl", f"_{i}_processed.jsonl"
             )
