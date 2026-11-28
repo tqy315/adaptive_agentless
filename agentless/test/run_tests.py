@@ -10,12 +10,12 @@ from typing import Any
 import docker
 from swebench.harness.constants import (
     FAIL_TO_PASS,
-    KEY_INSTANCE_ID,
     MAP_REPO_VERSION_TO_SPECS,
     PASS_TO_PASS,
     USE_X86,
     SWEbenchInstance,
 )
+KEY_INSTANCE_ID = "instance_id"
 from swebench.harness.docker_build import build_env_images
 from swebench.harness.run_evaluation import get_dataset_from_preds, run_instance
 from swebench.harness.test_spec import (

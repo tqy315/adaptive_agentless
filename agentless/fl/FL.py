@@ -2,12 +2,19 @@ from abc import ABC, abstractmethod
 
 from agentless.repair.repair import construct_topn_file_context
 from agentless.util.compress_file import get_skeleton
+from agentless.util.ast_edit import (
+    assign_candidate_ids,
+    extract_edit_candidates,
+    format_candidate_prompt,
+    parse_selected_nodes,
+)
 from agentless.util.postprocess_data import extract_code_blocks, extract_locs_for_files
 from agentless.util.preprocess_data import (
     correct_file_paths,
     get_full_file_paths_and_classes_and_functions,
     get_repo_files,
     line_wrap_content,
+    transfer_arb_locs_to_locs,
     show_project_structure,
 )
 
@@ -234,7 +241,10 @@ Return just the locations wrapped with ```.
         **kwargs,
     ):
         super().__init__(instance_id, structure, problem_statement)
-        self.max_tokens = 300
+        # gpt-6 reasoning tokens count against max_completion_tokens. 300 is
+        # enough for older chat models but can be consumed before they emit a
+        # localization answer, leaving an empty response.
+        self.max_tokens = 2048 if model_name.startswith("gpt-6") else 300
         self.model_name = model_name
         self.backend = backend
         self.logger = logger
@@ -676,6 +686,116 @@ Return just the locations wrapped with ```.
 
         return (
             model_found_locs_separated_in_samples,
+            {"raw_output_loc": raw_outputs},
+            traj,
+        )
+
+    def localize_line_from_ast_nodes(
+        self,
+        file_names,
+        coarse_locs,
+        mock=False,
+        temperature=0.0,
+        num_samples=1,
+        max_nodes_per_file=120,
+    ):
+        """Select AST statement nodes and map them to existing line locations."""
+        from agentless.util.api_requests import num_tokens_from_messages
+        from agentless.util.model import make_model
+
+        file_contents = get_repo_files(self.structure, file_names)
+        candidates = []
+        for file_name in file_names:
+            source = file_contents.get(file_name, "")
+            coarse = coarse_locs.get(file_name, [])
+            allowed_intervals, _ = transfer_arb_locs_to_locs(
+                coarse,
+                self.structure,
+                file_name,
+                context_window=0,
+                loc_interval=True,
+                file_content=source,
+            )
+            candidates.extend(
+                extract_edit_candidates(
+                    file_name,
+                    source,
+                    allowed_intervals=allowed_intervals or None,
+                    max_candidates=max_nodes_per_file,
+                )
+            )
+
+        by_id = assign_candidate_ids(candidates)
+        if not candidates:
+            empty = {file_name: [""] for file_name in file_names}
+            return (
+                [empty] if num_samples > 1 else empty,
+                {"raw_output_loc": []},
+                {"prompt": "", "response": [], "usage": {}},
+            )
+
+        prompt = f"""
+Review the GitHub issue and select the source-code nodes that should be edited.
+The nodes were generated from the Python AST. Select nodes by their IDs only;
+do not invent line numbers or file names. Select the smallest complete statement
+or block that would need to change. Multiple nodes are allowed.
+
+### GitHub Problem Description ###
+{self.problem_statement}
+
+### AST Edit Candidates ###
+{format_candidate_prompt(candidates)}
+
+Return only the selected node IDs, wrapped in a code block. For example:
+```
+N0007
+N0012
+```
+""".strip()
+        self.logger.info(f"prompting with AST edit candidates:\n{prompt}")
+
+        if mock:
+            traj = {
+                "prompt": prompt,
+                "usage": {"prompt_tokens": len(prompt.split())},
+            }
+            empty = {file_name: [""] for file_name in file_names}
+            return ([empty] if num_samples > 1 else empty), {"raw_output_loc": []}, traj
+
+        if num_tokens_from_messages(prompt, self.model_name) >= MAX_CONTEXT_LENGTH:
+            raise ValueError("AST edit-location prompt is too long")
+
+        model = make_model(
+            model=self.model_name,
+            backend=self.backend,
+            logger=self.logger,
+            max_tokens=self.max_tokens,
+            temperature=temperature,
+            batch_size=num_samples,
+        )
+        raw_trajs = model.codegen(
+            prompt, num_samples=num_samples, prompt_cache=num_samples > 1
+        )
+        raw_outputs = [raw_traj["response"] for raw_traj in raw_trajs]
+        found_locs = [
+            parse_selected_nodes(raw_output, by_id, file_names)
+            for raw_output in raw_outputs
+        ]
+        traj = {
+            "prompt": prompt,
+            "response": raw_outputs,
+            "usage": {
+                "completion_tokens": sum(
+                    raw_traj["usage"]["completion_tokens"] for raw_traj in raw_trajs
+                ),
+                "prompt_tokens": sum(
+                    raw_traj["usage"]["prompt_tokens"] for raw_traj in raw_trajs
+                ),
+            },
+        }
+        self.logger.info(f"==== AST edit outputs ====\n{raw_outputs}")
+        return (
+            found_locs[0] if num_samples == 1 else found_locs,
             {"raw_output_loc": raw_outputs},
             traj,
         )

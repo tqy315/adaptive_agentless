@@ -400,12 +400,14 @@ def process_loc(loc, args, swe_bench_data, prev_o, write_lock=None):
 
     all_generations, counts, traj, prev_contents, file_names = [], [], [], [], []
     sample_responses = []
+    repair_max_tokens = 4096 if args.model.startswith("gpt-6") else 1024
+
     # get greedy sample
     model = make_model(
         model=args.model,
         logger=logger,
         backend=args.backend,
-        max_tokens=1024,
+        max_tokens=repair_max_tokens,
         temperature=0,
         batch_size=1,
     )
@@ -441,7 +443,7 @@ def process_loc(loc, args, swe_bench_data, prev_o, write_lock=None):
         model=args.model,
         logger=logger,
         backend=args.backend,
-        max_tokens=1024,
+        max_tokens=repair_max_tokens,
         temperature=0.8,
         batch_size=args.max_samples - 1,  # minus the 1 greedy sample
     )
@@ -752,7 +754,7 @@ def main():
             "deepseek-coder",
             "gpt-4o-mini-2024-07-18",
             "claude-3-5-sonnet-20241022",
-            "gpt-6.1-sol",
+            "gpt-6-luna",
         ],
     )
     parser.add_argument(

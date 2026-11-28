@@ -28,19 +28,27 @@ def create_chatgpt_config(
     system_message: str = "You are a helpful assistant.",
     model: str = "gpt-3.5-turbo",
 ) -> Dict:
+    # New OpenAI reasoning models reject the legacy ``max_tokens`` field.
+    # Keep the legacy field for older models supported by Agentless.
+    token_limit = (
+        {"max_completion_tokens": max_tokens}
+        if model.startswith("gpt-6")
+        else {"max_tokens": max_tokens}
+    )
+    sampling_config = {} if model.startswith("gpt-6") else {"temperature": temperature}
     if isinstance(message, list):
         config = {
             "model": model,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
+            **token_limit,
+            **sampling_config,
             "n": batch_size,
             "messages": [{"role": "system", "content": system_message}] + message,
         }
     else:
         config = {
             "model": model,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
+            **token_limit,
+            **sampling_config,
             "n": batch_size,
             "messages": [
                 {"role": "system", "content": system_message},

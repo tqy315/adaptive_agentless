@@ -179,6 +179,7 @@ def main():
             "deepseek-coder",
             "gpt-4o-mini-2024-07-18",
             "claude-3-5-sonnet-20241022",
+            "gpt-6-luna",
         ],
     )
     parser.add_argument(

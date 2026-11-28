@@ -8,7 +8,6 @@ from datasets import load_dataset
 from tqdm import tqdm
 
 from agentless.fl.FL import LLMFL
-from agentless.util.ast_search import build_ast_context
 from agentless.util.preprocess_data import (
     check_contains_valid_loc,
     filter_none_python,
@@ -127,22 +126,6 @@ def localize_instance(
 
     filter_none_python(structure)  # some basic filtering steps
     filter_out_test_files(structure)
-
-    if args.ast_guided:
-        # The nested structure is already normalized by get_repo_structure;
-        # use the helper that also handles nested repository directories.
-        from agentless.util.preprocess_data import (
-            get_full_file_paths_and_classes_and_functions,
-        )
-
-        file_entries, _, _ = get_full_file_paths_and_classes_and_functions(structure)
-        files = {path: "\n".join(lines) for path, lines in file_entries}
-        ast_context = build_ast_context(
-            problem_statement, files, limit=args.ast_symbol_limit
-        )
-        if ast_context:
-            problem_statement = f"{problem_statement}\n\n{ast_context}"
-            logger.info("Using AST-guided symbol context for localization")
 
     found_files = []
     found_related_locs = {}
@@ -301,22 +284,36 @@ def localize_instance(
                 )
                 if not args.direct_edit_loc:
                     coarse_found_locs = found_related_locs
-                    (
-                        found_edit_locs,
-                        additional_artifact_loc_edit_location,
-                        edit_loc_traj,
-                    ) = fl.localize_line_from_coarse_function_locs(
-                        pred_files,
-                        coarse_found_locs,
-                        context_window=args.context_window,
-                        add_space=args.add_space,
-                        no_line_number=args.no_line_number,
-                        sticky_scroll=args.sticky_scroll,
-                        mock=args.mock,
-                        temperature=trying_temp,
-                        num_samples=args.num_samples,
-                        keep_old_order=args.keep_old_order,
-                    )
+                    if args.ast_edit_loc:
+                        (
+                            found_edit_locs,
+                            additional_artifact_loc_edit_location,
+                            edit_loc_traj,
+                        ) = fl.localize_line_from_ast_nodes(
+                            pred_files,
+                            coarse_found_locs,
+                            mock=args.mock,
+                            temperature=trying_temp,
+                            num_samples=args.num_samples,
+                            max_nodes_per_file=args.ast_node_limit,
+                        )
+                    else:
+                        (
+                            found_edit_locs,
+                            additional_artifact_loc_edit_location,
+                            edit_loc_traj,
+                        ) = fl.localize_line_from_coarse_function_locs(
+                            pred_files,
+                            coarse_found_locs,
+                            context_window=args.context_window,
+                            add_space=args.add_space,
+                            no_line_number=args.no_line_number,
+                            sticky_scroll=args.sticky_scroll,
+                            mock=args.mock,
+                            temperature=trying_temp,
+                            num_samples=args.num_samples,
+                            keep_old_order=args.keep_old_order,
+                        )
                     additional_artifact_loc_edit_location = [
                         additional_artifact_loc_edit_location
                     ]
@@ -571,15 +568,15 @@ def main():
     parser.add_argument("--irrelevant", action="store_true")
     parser.add_argument("--direct_edit_loc", action="store_true")
     parser.add_argument(
-        "--ast_guided",
+        "--ast_edit_loc",
         action="store_true",
-        help="Add AST-ranked symbol context to localization prompts.",
+        help="Select Python AST statement nodes for fine-grained edit locations.",
     )
     parser.add_argument(
-        "--ast_symbol_limit",
+        "--ast_node_limit",
         type=int,
-        default=40,
-        help="Maximum AST symbols to include in localization prompts.",
+        default=120,
+        help="Maximum AST edit candidates per file.",
     )
     parser.add_argument(
         "--num_threads",
@@ -606,6 +603,7 @@ def main():
             "gpt-4o-mini-2024-07-18",
             "claude-3-5-sonnet-20241022",
             "gpt-6.1-sol",
+            "gpt-6-luna",
         ],
     )
     parser.add_argument(

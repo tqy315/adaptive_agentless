@@ -250,6 +250,14 @@ def generate_tests(args):
         json.dump(vars(args), f, indent=4)
 
     swe_bench_data = load_dataset(args.dataset, split="test")
+    if args.instance_ids_file:
+        with open(args.instance_ids_file, "r") as f:
+            selected_instance_ids = {
+                line.strip() for line in f if line.strip()
+            }
+        swe_bench_data = swe_bench_data.filter(
+            lambda row: row["instance_id"] in selected_instance_ids
+        )
     instances = swe_bench_data["instance_id"]
     prev_o = load_jsonl(args.output_file) if os.path.exists(args.output_file) else []
 
@@ -500,6 +508,7 @@ def main():
             "deepseek-coder",
             "gpt-4o-mini-2024-07-18",
             "claude-3-5-sonnet-20241022",
+            "gpt-6-luna",
         ],
     )
     parser.add_argument(
@@ -518,6 +527,11 @@ def main():
         help="Number of threads to use for creating API requests",
     )
     parser.add_argument("--target_id", type=str)
+    parser.add_argument(
+        "--instance_ids_file",
+        type=str,
+        help="Optional file containing one instance_id per line to restrict generation.",
+    )
     parser.add_argument(
         "--mock", action="store_true", help="Mock run to compute prompt tokens."
     )

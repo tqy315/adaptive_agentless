@@ -1,15 +1,20 @@
 import argparse
 import json
 import os
+from enum import Enum
 
 import jsonlines
 from datasets import load_dataset
 from swebench.harness.constants import (
     FAIL_TO_PASS,
-    KEY_INSTANCE_ID,
     PASS_TO_PASS,
-    TestStatus,
 )
+KEY_INSTANCE_ID = "instance_id"
+try:
+    from swebench.harness.constants import TestStatus
+except ImportError:
+    class TestStatus(Enum):
+        PASSED = "PASSED"
 from swebench.harness.grading import get_eval_tests_report, get_logs_eval
 
 from agentless.test.run_tests import run_tests

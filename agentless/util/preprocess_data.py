@@ -1,5 +1,6 @@
 import json
 import os
+import re
 
 from agentless.util.parse_global_var import parse_global_var_from_code
 from get_repo_structure.get_repo_structure import (
@@ -253,11 +254,12 @@ def transfer_arb_locs_to_locs(
                     # TODO: can recover the corresponding function instead of throwing it away
                     continue
                 loc = loc[len("line: ") :].strip().split()[0]
-                try:
-                    # line_loc.append(int(loc))
-                    line_loc.append((int(loc), int(loc)))
-                except:
-                    continue
+                match = re.fullmatch(r"(\d+)(?:-(\d+))?", loc)
+                if match:
+                    start = int(match.group(1))
+                    end = int(match.group(2) or match.group(1))
+                    if start <= end:
+                        line_loc.append((start, end))
             elif loc.startswith("variable:"):
                 vars = loc[len("variable:") :].strip().split()
                 for v in vars:
